@@ -642,7 +642,7 @@ class ConstructionService:
                     tag = f"{target}: "
                     con.execute(
                         f"UPDATE {table} SET {q(ERRORS_COLUMN)} = nullif(array_to_string(list_filter("
-                        f"string_split(coalesce({q(ERRORS_COLUMN)}, ''), '; '), x -> x <> '' AND NOT starts_with(x, {lit(tag)})), '; '), '') "
+                        f"string_split(coalesce({q(ERRORS_COLUMN)}, ''), '; '), lambda x: x <> '' AND NOT starts_with(x, {lit(tag)})), '; '), '') "
                         f'WHERE "__rn" IN (SELECT row_ref FROM applied WHERE target = {lit(target)})')
                 if STATUS_COLUMN in cols:
                     con.execute(f"UPDATE {table} SET {q(STATUS_COLUMN)} = CASE WHEN {q(ERRORS_COLUMN)} IS NULL THEN 'OK' ELSE 'FAILED' END "

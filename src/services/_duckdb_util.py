@@ -48,7 +48,7 @@ def file_relation(path: Path, all_varchar: bool = True) -> tuple[str, str]:
     posix = lit(path.as_posix())
     if suffix in (".csv", ".tsv", ".txt"):
         flag = "all_varchar=true, " if all_varchar else ""
-        return "csv", f"read_csv({posix}, {flag}header=true, null_padding=true)"
+        return "csv", f"read_csv({posix}, {flag}header=true, null_padding=true, parallel=false)"
     if suffix in (".parquet", ".pq"):
         return "parquet", f"read_parquet({posix})"
     raise ValueError(f"unsupported file type '{path.suffix}' (expected CSV or Parquet)")

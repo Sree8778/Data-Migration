@@ -115,9 +115,9 @@ class ProfilerService:
         posix = _lit(path.as_posix())
         if suffix in (".csv", ".tsv", ".txt"):
             fmt = "csv"
-            raw_text = f"read_csv({posix}, all_varchar=true, header=true, null_padding=true)"
+            raw_text = f"read_csv({posix}, all_varchar=true, header=true, null_padding=true, parallel=false)"
             typed = (
-                f"read_csv({posix}, sample_size={self._type_sample_size}, header=true, null_padding=true)"
+                f"read_csv({posix}, sample_size={self._type_sample_size}, header=true, null_padding=true, parallel=false)"
             )
         elif suffix in (".parquet", ".pq"):
             fmt = "parquet"
