@@ -174,8 +174,21 @@ def test_rule_expressions_cannot_ask_for_gigantic_strings():
 def test_chained_matches_across_different_tax_numbers_are_reported(tmp_path):
     rows = [("1", "Acme Holdings", "5 Dock Road", "US111111111"), ("2", "Acme Holdings", "5 Dock Road", None), ("3", "Acme Holdings", "5 Dock Road", "US222222222"),
             ("4", "Zed Logistics", "9 Pier Street", "US333333333")]
-    report, _ = _dedupe(tmp_path, rows, veto=True)   # 1~2 and 2~3 match; 1~3 is vetoed. The chain would join them, so the second link is refused: one merge, and the report says why
-    assert report.duplicate_children == 1 and report.chain_links_refused == 1
+    report, rows_out = _dedupe(tmp_path, rows, veto=True)
+    # 1~2 and 2~3 match equally well; 1~3 is vetoed. Record 2 could belong to either company: it used to be given to whichever was met first. Now it is given to
+    # neither, and both pairs go to the review list (the chain is not "refused", it is set aside for a person).
+    assert report.duplicate_children == 0 and report.ambiguous_pairs_held_back == 2 and report.chain_links_refused == 0
+    assert not any(r["is_duplicate_child"] for r in rows_out.values())
+    assert any("could belong to either" in w for w in report.warnings), report.warnings
+
+
+def test_a_chain_through_weaker_evidence_is_still_refused_and_reported(tmp_path):
+    """Record 2 matches company 1 by its address-backed name and company 3 by the name alone (no street): the stronger link wins, the chain link is refused."""
+    rows = [("1", "Acme Holdings", "5 Dock Road", "US111111111"), ("2", "Acme Holdings", "5 Dock Road", None), ("3", "Acme Holdings", None, "US222222222"),
+            ("4", "Zed Logistics", "9 Pier Street", "US333333333")]
+    report, rows_out = _dedupe(tmp_path, rows, veto=True)
+    assert report.duplicate_children == 1 and report.chain_links_refused == 1 and report.ambiguous_pairs_held_back == 0
+    assert rows_out["2"]["is_duplicate_child"] and not rows_out["3"]["is_duplicate_child"]
     assert any("different tax numbers" in w for w in report.warnings), report.warnings
 
 

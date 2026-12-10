@@ -32,6 +32,7 @@ from src.seeds.seed_sap_catalog import SAP_BP_TABLES, seed_sap_catalog
 from src.services.embedding_service import EmbeddingService, SentenceTransformerEncoder
 from src.services.llm_mapper_service import (
     DEFAULT_MODEL,
+    MAX_TOKENS,
     LLMMapperService,
     LLMOutputError,
     LLMUnavailableError,
@@ -315,6 +316,22 @@ def test_llm_client_accepts_fenced_json_and_raises_on_persistent_garbage():
         base_url="http://x/v1"))
     with pytest.raises(LLMOutputError):
         bad.recommend(_ctx(), [])
+
+
+def test_llm_client_caps_the_reply_length_so_a_looping_model_cannot_stall_the_run():
+    """A small model in JSON mode once generated until the 900 s timeout and aborted the whole mapping run. Every request carries
+    max_tokens, and the reply it cuts off (invalid JSON) becomes an LLMOutputError for that column, not a hang."""
+    bodies = []
+    runaway = '{"target_table": "BUT000", "reasoning": "' + "very " * 2000  # what a cut-off reply looks like: never closed
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": runaway}, "finish_reason": "length"}]})
+
+    llm = LLMMapperService(client=httpx.Client(transport=httpx.MockTransport(handler), base_url="http://x/v1"))
+    with pytest.raises(LLMOutputError):
+        llm.recommend(_ctx(), [])
+    assert bodies and all(b["max_tokens"] == MAX_TOKENS and 0 < MAX_TOKENS <= 4096 for b in bodies)
 
 
 def test_llm_client_reports_unavailable_ollama():

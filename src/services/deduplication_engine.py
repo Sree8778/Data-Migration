@@ -92,10 +92,15 @@ def _fold_sql(expression: str) -> str:
     return f"strip_accents({text})"
 
 
-def _name_norm_sql(column: str) -> str:
+def _name_base_sql(column: str) -> str:
+    """The folded name with its legal form still in it ("JUNG BAU GMBH")."""
     # periods are dropped (L.L.C. -> LLC, K.K. -> KK) before other punctuation becomes a space
     undotted = f"regexp_replace({_fold_sql(f'CAST({q(column)} AS VARCHAR)')}, '\\.', '', 'g')"
-    base = f"trim(regexp_replace(regexp_replace({undotted}, '[^\\p{{L}}\\p{{N}} ]', ' ', 'g'), '\\s+', ' ', 'g'))"
+    return f"trim(regexp_replace(regexp_replace({undotted}, '[^\\p{{L}}\\p{{N}} ]', ' ', 'g'), '\\s+', ' ', 'g'))"
+
+
+def _name_norm_sql(column: str) -> str:
+    base = _name_base_sql(column)
     stripped = base
     suffixes = "|".join(LEGAL_SUFFIXES)
     for _ in range(3):  # repeated: "CO LTD" needs two passes
@@ -166,6 +171,8 @@ class DeduplicationEngine:
 
             veto_codes = self._veto_codes(con, config, eligible_sql, total)   # per tax-number key: a code per row (-1 = none), to refuse links between different ones
             exact_vetoed = 0
+            exact_held: dict[tuple[int, int], float] = {}   # shared phone number at two plainly different streets: a branch or a switchboard, for a person to decide
+            ambiguous: dict[tuple[int, int], float] = {}    # a record without a tax number that matches two different tax numbers equally well, for a person to decide
             for key in config.exact_keys:  # ---- phase 1
                 a, b, ignored = self._exact_edges(con, key, eligible_sql, config.max_key_group)
                 if veto_codes and not key.vetoes_fuzzy and len(a):
@@ -174,6 +181,12 @@ class DeduplicationEngine:
                         keep &= ~((codes[a] >= 0) & (codes[b] >= 0) & (codes[a] != codes[b]))
                     exact_vetoed += int(len(a) - keep.sum())
                     a, b = a[keep], b[keep]
+                if key.normalizer == "digits" and not key.vetoes_fuzzy and len(a) and config.name_column:   # a phone number, not a tax number
+                    apart, similarity = self._streets_apart(con, config, a, b)
+                    if apart.any():
+                        for x, y, score in zip(a[apart].tolist(), b[apart].tolist(), similarity[apart].tolist()):
+                            exact_held[(min(x, y), max(x, y))] = score
+                        a, b = a[~apart], b[~apart]
                 exact_counts[key.name] = int(len(a))
                 if ignored:
                     ignored_keys[key.name] = ignored
@@ -193,10 +206,15 @@ class DeduplicationEngine:
                     edges_a.append(a); edges_b.append(b)
                     edge_reason.append(np.full(len(a), len(reasons) - 1, dtype=np.int32))
                     edge_weak.append(fuzzy.weak)
+                for pair, score in exact_held.items():
+                    fuzzy.possible[pair] = max(fuzzy.possible.get(pair, 0.0), score)
 
             reviewed_merges, reviewed_separations, decided = self._apply_decisions(con, config, total, edges_a, edges_b, edge_reason, edge_weak, reasons)
             tax_reasons = {f"EXACT:{k.name}" for k in config.exact_keys if k.vetoes_fuzzy}
-            clusters, chain_refused = self._cluster_checked(total, edges_a, edges_b, edge_reason, edge_weak, reasons, veto_codes, tax_reasons)
+            clusters, chain_refused = self._cluster_checked(total, edges_a, edges_b, edge_reason, edge_weak, reasons, veto_codes, tax_reasons, ambiguous)
+            if ambiguous and fuzzy is not None:
+                for pair, score in ambiguous.items():
+                    fuzzy.possible[pair] = max(fuzzy.possible.get(pair, 0.0), score)
             conflicting_groups = self._conflicting_groups(config, clusters, veto_codes)
             comp_cols = config.completeness_columns or [
                 c for c in columns if not c.startswith("_") and c != config.pk_column
@@ -233,6 +251,9 @@ class DeduplicationEngine:
         if not any(k.vetoes_fuzzy for k in config.exact_keys) and config.name_column:
             warnings.append("No tax / VAT number column is part of the matching, so two companies with the same name and address cannot be told apart by their tax numbers, and a shared "
                             "phone number or e-mail address links them. If the table has such a column, name it in the matching setup (an exact key with 'vetoes_fuzzy').")
+        if ambiguous:
+            warnings.append(f"{len(ambiguous):,} pair(s) were NOT merged because a record without a tax number matched two companies with DIFFERENT tax numbers equally well "
+                            "(same name, same evidence): it could belong to either. The record loads on its own; the pairs are on the review list.")
         if chain_refused:
             warnings.append(f"{chain_refused:,} link(s) were NOT made because they would have put two different tax numbers into one group (they were reached through a record "
                             "that has no tax number). The stronger evidence was kept; the refused links are not in the review list.")
@@ -244,6 +265,9 @@ class DeduplicationEngine:
         if common_held:
             warnings.append(f"{common_held:,} pair(s) matched on a COMMON name (shared by {config.common_name_count} or more records) with nothing but a city to back it. "
                             "They were NOT merged: both records load, and the pairs are in possible_duplicates.parquet for a person to decide.")
+        if exact_held:
+            warnings.append(f"{len(exact_held):,} shared phone number link(s) were NOT merged because the two records are at plainly different streets "
+                            "(a branch, or a head-office switchboard): they are on the review list of possible duplicates.")
         if exact_vetoed:
             warnings.append(f"{exact_vetoed:,} shared e-mail / phone link(s) were NOT made because the two records carry different tax numbers: two legal entities.")
         return DedupReport(
@@ -263,6 +287,8 @@ class DeduplicationEngine:
             common_name_pairs_held_back=common_held,
             street_conflict_pairs_held_back=street_held,
             exact_links_vetoed=exact_vetoed,
+            exact_links_held_back=len(exact_held),
+            ambiguous_pairs_held_back=len(ambiguous),
             chain_links_refused=chain_refused,
             fuzzy_blocks_limited=limited,
             enriched_cells=enriched_cells,
@@ -390,14 +416,14 @@ class DeduplicationEngine:
         # as the comparison itself ignores word order), the start of the address, and the house number + postal code (the digits of the address: very selective, so it finds
         # the same site even when the name starts differently and the street is written another way, in a table where "Hauptstraße" or "Müller" alone is a huge block).
         con.execute(
-            f'CREATE TEMP TABLE fz AS SELECT "__id", sn AS nn, ns, an, st, '
+            f'CREATE TEMP TABLE fz AS SELECT "__id", sn AS nn, ns, nb, an, st, '
             f"CAST(hash(array_to_string(regexp_extract_all(sn, '[0-9]+'), ' ')) % 1000000007 AS BIGINT) AS ndc, "
             f"CAST(hash(array_to_string(dg, ' ')) % 1000000007 AS BIGINT) AS adc, CAST((CASE WHEN an <> '' THEN 1 ELSE 0 END) + (CASE WHEN st THEN 2 ELSE 0 END) + 4 * len(dg) AS BIGINT) AS fl, "
             f"left(replace(sn, ' ', ''), 3) AS b1, "
             f"CASE WHEN an <> '' THEN left(replace(an, ' ', ''), 6) END AS b2, "
             f"CASE WHEN len(dg) >= 2 OR (len(dg) = 1 AND len(dg[1]) >= 4) THEN array_to_string(dg, ' ') END AS b3 FROM ("
-            f"SELECT \"__id\", array_to_string(list_sort(string_split(nn, ' ')), ' ') AS sn, nn AS ns, an, st, list_sort(regexp_extract_all(an, '[0-9]+')) AS dg FROM ("
-            f'SELECT "__id", {_name_norm_sql(config.name_column)} AS nn, {addr} AS an, ({strong}) AS st '
+            f"SELECT \"__id\", array_to_string(list_sort(string_split(nn, ' ')), ' ') AS sn, nn AS ns, nb, an, st, list_sort(regexp_extract_all(an, '[0-9]+')) AS dg FROM ("
+            f'SELECT "__id", {_name_norm_sql(config.name_column)} AS nn, {_name_base_sql(config.name_column)} AS nb, {addr} AS an, ({strong}) AS st '
             f"FROM stg WHERE {eligible_sql} AND {q(config.name_column)} IS NOT NULL) WHERE nn <> '')"
         )
         common = {r[0] for r in con.execute(f"SELECT nn FROM fz GROUP BY nn HAVING count(*) >= {int(config.common_name_count)}").fetchall()}
@@ -413,17 +439,17 @@ class DeduplicationEngine:
         for block_col in ("b1", "b2", "b3"):
             blocks = self._blocks(con.execute(
                 f'SELECT list("__id" ORDER BY "__id"), list(nn ORDER BY "__id"), list(an ORDER BY "__id"), list(fl ORDER BY "__id"), list(ndc ORDER BY "__id"), list(adc ORDER BY "__id"), '
-                f'list({"ns" if block_col == "b3" else "CAST(NULL AS VARCHAR)"} ORDER BY "__id") '
+                f'list({"ns" if block_col == "b3" else "CAST(NULL AS VARCHAR)"} ORDER BY "__id"), list({"nb" if block_col == "b3" else "CAST(NULL AS VARCHAR)"} ORDER BY "__id") '
                 f"FROM fz WHERE {block_col} IS NOT NULL GROUP BY {block_col} HAVING count(*) > 1"
             ))
-            for ids, names, addrs, flags, ndc, adc, raws in blocks:
+            for ids, names, addrs, flags, ndc, adc, raws, bases in blocks:
                 n = len(ids)
                 banded = n > config.max_block_size
                 if banded:
                     # An oversized block (a very common name prefix or street) compared all-against-all grows with n squared. Sort it by name
                     # and compare each record only with its nearest neighbours: similar names are adjacent, so the near-duplicates are still met.
                     order = sorted(range(n), key=names.__getitem__)
-                    ids, names, addrs, flags, ndc, adc, raws = ([col[k] for k in order] for col in (ids, names, addrs, flags, ndc, adc, raws))
+                    ids, names, addrs, flags, ndc, adc, raws, bases = ([col[k] for k in order] for col in (ids, names, addrs, flags, ndc, adc, raws, bases))
                     limited_blocks += 1
                 else:
                     evaluated += n * (n - 1) // 2
@@ -445,6 +471,15 @@ class DeduplicationEngine:
                         # or left out changes the words, which the word-sorting comparison above cannot see through.
                         joined = [x.replace(" ", "") for x in raws]   # the words in their original order
                         scores = np.maximum(scores, process.cdist(joined[start : start + len(chunk)], joined[start:end], scorer=fuzz.ratio, dtype=np.float32, workers=self._threads, score_cutoff=review_cut))
+                        # The same with the legal form left in, but only where the legal form was stripped UNEVENLY: a typo inside it ("Jung BauG mbH", "Mainbau mGbH") keeps
+                        # it from being stripped on one side, and then "JUNGBAU" meets "JUNGBAUGMBH"; with the legal form on both sides the two spellings are one or two
+                        # letters apart. Where both lost the same number of legal-form words the stripped names already decide: comparing "OSTGARTENBAUGMBH" with
+                        # "SCHMIDTGARTENBAUGMBH" would only add the shared "GMBH" to two different firms in one building.
+                        whole = [x.replace(" ", "") for x in bases]
+                        stripped_words = np.array([len(b.split()) - len(r.split()) for b, r in zip(bases, raws)])
+                        uneven = stripped_words[start : start + len(chunk), None] != stripped_words[None, start:end]
+                        with_form = process.cdist(whole[start : start + len(chunk)], whole[start:end], scorer=fuzz.ratio, dtype=np.float32, workers=self._threads, score_cutoff=review_cut)
+                        scores = np.maximum(scores, np.where(uneven, with_form, 0))
                     rows, cols = np.nonzero(scores >= review_cut)
                     keep = cols > rows  # upper triangle only (columns are counted from `start`)
                     rows, cols = rows[keep], cols[keep] + start
@@ -508,11 +543,40 @@ class DeduplicationEngine:
         return _Fuzzy(arr[:, 0], arr[:, 1], np.array([pairs[k] for k in keys], dtype=bool), evaluated, vetoed, limited_blocks, possible, possible_overflow, len(held), street_held)
 
     @staticmethod
+    def _street_columns(config: DedupConfig) -> list[str]:
+        return [c for c in config.address_columns if any(t in c.upper() for t in ("STREET", "STRASSE", "STRAS"))]
+
+    @staticmethod
+    def _streets_apart(con, config: DedupConfig, a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per exact phone edge: True when both records name a street and the two streets are plainly different. A shared phone number then points to one organisation
+        with several sites (a branch office listed with the head office's switchboard) rather than to one record entered twice, which keeps its street. E-mail links are
+        left alone: an exact mailbox is usually one customer, and a tax-number key is one legal entity at any address.
+        Street spellings ("Hauptstr." / "Hauptstraße", a typo) stay far above the cut, as in `_street_conflicts`. Also returns, per edge, the name similarity (0-100)
+        that the review list shows for a held-back pair."""
+        street_cols = DeduplicationEngine._street_columns(config)
+        apart = np.zeros(len(a), dtype=bool)
+        similarity = np.zeros(len(a), dtype=float)
+        if not street_cols or not len(a):
+            return apart, similarity
+        needed = np.unique(np.concatenate([a, b]))
+        con.register("need_street", pd.DataFrame({"i": needed}))
+        rows = con.execute(f'SELECT s."__id", {_address_norm_sql(street_cols)}, {_name_norm_sql(config.name_column)} FROM stg s JOIN need_street n ON n.i = s."__id"').fetchall()
+        con.unregister("need_street")
+        street = {r[0]: r[1] for r in rows}
+        name = {r[0]: r[2] or "" for r in rows}
+        for n, (x, y) in enumerate(zip(a.tolist(), b.tolist())):
+            sa, sb = street.get(x, ""), street.get(y, "")
+            if sa and sb and sa != sb and max(fuzz.token_sort_ratio(sa, sb), fuzz.ratio(sa.replace(" ", ""), sb.replace(" ", ""))) < _STREET_AGREEMENT:
+                apart[n] = True
+                similarity[n] = fuzz.token_sort_ratio(name.get(x, ""), name.get(y, ""))
+        return apart, similarity
+
+    @staticmethod
     def _street_conflicts(con, config: DedupConfig, pairs: dict, possible: dict, threshold: float) -> int:
         """Two records with the same name, city, postal code and house number but streets that are plainly different ("Goethestraße 95" and "Eichenring 95") are probably two
         people who share a common name and a coincidence of numbers: the name carries most of the score, so the street is checked on its own. Such a pair is moved from the
         merges to the review list. Street spellings ("Hauptstr." / "Hauptstraße", a typo) stay far above the cut."""
-        street_cols = [c for c in config.address_columns if any(t in c.upper() for t in ("STREET", "STRASSE", "STRAS"))]
+        street_cols = DeduplicationEngine._street_columns(config)
         if not pairs or not street_cols:
             return 0
         needed = np.unique(np.array(list(pairs), dtype=np.int64).ravel())
@@ -614,7 +678,7 @@ class DeduplicationEngine:
         return labels.astype(np.int64)
 
     @staticmethod
-    def _cluster_checked(total, edges_a, edges_b, edge_reason, edge_weak, reasons, veto_codes, tax_reasons) -> tuple[np.ndarray, int]:
+    def _cluster_checked(total, edges_a, edges_b, edge_reason, edge_weak, reasons, veto_codes, tax_reasons, ambiguous: Optional[dict] = None) -> tuple[np.ndarray, int]:
         """Connected groups, except that a link which would put two DIFFERENT tax numbers into one group is refused: two legal entities must not become one because a record
         with no tax number matched both of them. Only the (few) groups that would hold two tax numbers are redone, link by link, strongest evidence first (tax number, other exact
         key, address-backed name match, name-only match); a link a person decided is never refused. The edge lists are filtered in place."""
@@ -640,6 +704,34 @@ class DeduplicationEngine:
         priority = np.where(reviewed, 0, np.where(is_tax, 1, np.where(is_exact, 2, 3 + weak.astype(np.int8))))
         idx = np.nonzero(np.isin(labels[a], np.array(sorted(bad))))[0]
         idx = idx[np.argsort(priority[idx], kind="stable")]
+
+        # A record with no tax number whose strongest evidence points equally to two DIFFERENT tax numbers (two companies of the same name at the same address, and a
+        # copy without a tax number) belongs to one of them, but nothing says which. Taking the first link would attach it, and fill its blanks, to an arbitrary one of
+        # the two legal entities. Such a record is left on its own and every pair it forms with them goes to the review list for a person to decide.
+        untaxed = np.all(np.stack([c < 0 for c in veto_codes]), axis=0)
+        best: dict[int, tuple[int, set]] = {}
+        for e in idx:
+            if reviewed[e]:
+                continue
+            for u, v in ((int(a[e]), int(b[e])), (int(b[e]), int(a[e]))):
+                if untaxed[u] and not untaxed[v]:
+                    p, seen = best.get(u, (99, set()))
+                    if priority[e] < p:
+                        best[u] = (int(priority[e]), {tuple(int(c[v]) for c in veto_codes)})
+                    elif priority[e] == p:
+                        seen.add(tuple(int(c[v]) for c in veto_codes))
+        torn = {u for u, (_, seen) in best.items() if len(seen) > 1}
+        all_idx = idx   # every record of the redone groups gets a new label, also one whose only link is refused below
+        refused = np.zeros(len(a), dtype=bool)   # links refused because they would join two tax numbers (counted and reported as such)
+        set_aside = np.zeros(len(a), dtype=bool)  # links of a torn record: on the review list instead
+        if torn:
+            for e in idx:
+                u, v = int(a[e]), int(b[e])
+                if not reviewed[e] and (u in torn or v in torn):
+                    set_aside[e] = True
+                    if ambiguous is not None and (u in torn) != (v in torn) and not untaxed[v if u in torn else u]:
+                        ambiguous[(min(u, v), max(u, v))] = 100.0 - 10.0 * float(priority[e] - 1)   # the stronger the evidence, the higher on the list
+            idx = idx[~set_aside[idx]]
         parent: dict[int, int] = {}
         held: dict[int, list[int]] = {}
 
@@ -656,7 +748,6 @@ class DeduplicationEngine:
                 held[root] = [int(c[root]) for c in veto_codes]
             return held[root]
 
-        refused = np.zeros(len(a), dtype=bool)
         for e in idx:
             rx, ry = find(int(a[e])), find(int(b[e]))
             if rx == ry:
@@ -667,12 +758,12 @@ class DeduplicationEngine:
                 continue
             parent[ry] = rx
             held[rx] = [p if p >= 0 else q for p, q in zip(cx, cy)]
-        nodes = np.unique(np.concatenate([a[idx], b[idx]]))
+        nodes = np.unique(np.concatenate([a[all_idx], b[all_idx]]))
         base = int(labels.max()) + 1
         for node in nodes:
             labels[node] = base + find(int(node))
         _, labels = np.unique(labels, return_inverse=True)
-        keep, start = ~refused, 0
+        keep, start = ~(refused | set_aside), 0
         for i, n in enumerate(lengths):
             part = keep[start : start + n]
             edges_a[i], edges_b[i], edge_reason[i], edge_weak[i] = edges_a[i][part], edges_b[i][part], edge_reason[i][part], edge_weak[i][part]

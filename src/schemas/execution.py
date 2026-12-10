@@ -155,6 +155,8 @@ class DedupReport(_Model):
     common_name_pairs_held_back: int = 0  # name matches NOT merged because the name is a common one and nothing but the city backed it: sent to review instead
     chain_links_refused: int = 0  # links NOT made because they would have put two different tax numbers into one group (reached through a record that has no tax number)
     exact_links_vetoed: int = 0  # shared e-mail / phone links NOT made because the two records carry different tax numbers (two legal entities)
+    ambiguous_pairs_held_back: int = 0  # pairs of a record without a tax number that matched two different tax numbers equally well; on the review list
+    exact_links_held_back: int = 0  # shared phone links NOT merged because the two records are at plainly different streets; on the review list
     fuzzy_pairs_vetoed: int = 0  # name/address matches NOT merged because a veto key (tax number) differs between the two records
     samples: list[ClusterSample]
     output_path: str

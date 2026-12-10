@@ -34,12 +34,15 @@ log = logging.getLogger("migration.llm")
 PROVIDERS = ("ollama", "gemini", "ollama-only")
 OLLAMA_RETRY_AFTER_SECONDS = 120  # after an Ollama failure, go straight to the fallback for this long
 
-# Overridable through the environment (OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT seconds).
+# Overridable through the environment (OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT seconds, OLLAMA_MAX_TOKENS).
 # The default timeout is generous because a 7B model on CPU needs minutes per long prompt.
 DEFAULT_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:7b")
 DEFAULT_TIMEOUT = float(os.environ.get("OLLAMA_TIMEOUT", "900"))
 KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "60m")
+# Caps one reply. Without it a small model can loop (seen with qwen2.5-coder:3b in JSON mode: it filled its context twice and ran into the
+# 900 s timeout, which aborted the whole mapping run). A mapping answer is ~100-300 tokens; a cut-off reply is invalid JSON and is retried.
+MAX_TOKENS = int(os.environ.get("OLLAMA_MAX_TOKENS", "1024"))
 NO_MATCH = "NO_MATCH"
 MAX_PROMPT_SAMPLES = 3
 
@@ -312,6 +315,7 @@ class LLMMapperService:
             "messages": messages,
             "temperature": 0.0,
             "seed": 0,
+            "max_tokens": MAX_TOKENS,
             "stream": False,
             "response_format": {"type": "json_object"},
         }

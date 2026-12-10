@@ -78,6 +78,37 @@ def test_a_shared_phone_still_links_when_one_record_has_no_tax_number_or_the_sam
     assert run(tmp_path, one_missing)[0].duplicate_children == 1                                            # nothing to contradict it
 
 
+def test_a_branch_with_the_head_office_phone_at_another_street_is_not_merged_but_reviewed(tmp_path):
+    """Found by the German scale file: "Meyer Chemie Werk 1 GmbH, Birkenplatz 131b" (no tax number) and "Meyer Chemie GmbH Niederlassung, Postplatz 148" share the
+    head office's phone. Nothing contradicted the link, so the branch disappeared into the parent: two legal entities lost. Now the pair waits for a person."""
+    rows = [row(1, "Meyer Chemie Werk 1 GmbH", street="Birkenplatz 131b", city="Wear", phone="+49 78 65810159"),
+            row(2, "Meyer Chemie GmbH Niederlassung", street="Postplatz 148", city="Wear", tax="DE140005046", phone="+49 78 65810159")]
+    report, result = run(tmp_path, rows)
+    assert report.duplicate_children == 0 and not any(child for child, _ in result.values())
+    assert report.exact_links_held_back == 1 and report.possible_duplicate_pairs == 1
+    assert any("plainly different streets" in w for w in report.warnings)
+
+
+def test_the_street_check_leaves_tax_number_and_e_mail_links_alone(tmp_path):
+    """Only a phone number is shared by a whole organisation's sites; the same tax number is one legal entity at any address, an exact mailbox usually one customer."""
+    for n, (key, value) in enumerate([("tax", "DE140005046"), ("email", "m.meyer@meyer-chemie.example")]):
+        sub = tmp_path / key
+        sub.mkdir()
+        rows = [row(1, "Meyer Chemie GmbH", street="Birkenplatz 131b", **{key: value}), row(2, "Meyer Chemie Niederlassung", street="Postplatz 148", **{key: value})]
+        report, _ = run(sub, rows)
+        assert report.duplicate_children == 1 and report.exact_links_held_back == 0, key
+
+
+def test_a_shared_phone_at_the_same_street_still_merges_whatever_the_name(tmp_path):
+    """The planted 'same phone, different name' duplicates keep their street (one record entered twice), so they must still merge, also with a street spelling."""
+    for n, (x, y) in enumerate([("Postplatz 148", "Postplatz 148"), ("Hauptstraße 4", "Hauptstr. 4"), ("Birkenplatz 131b", "")]):
+        sub = tmp_path / f"s{n}"
+        sub.mkdir()
+        rows = [row(1, "Meyer Chemie GmbH", street=x, phone="+49 78 65810159"), row(2, "Kunde 4711", street=y, phone="+49 78 65810159")]
+        report, _ = run(sub, rows)
+        assert report.duplicate_children == 1 and report.exact_links_held_back == 0, (x, y)
+
+
 def test_a_record_without_a_tax_number_cannot_join_two_companies_with_different_ones(tmp_path):
     """1 and 3 carry different tax numbers; 2 has none and shares the phone number with both. It may join ONE of them, never both: the second link is refused (and said so)."""
     rows = [row(1, "Alder Tools GmbH", tax="DE111111111", phone="+49 30 555 1234"), row(2, "Alder Tools", tax="", phone="+49 30 555 1234"),
@@ -86,6 +117,27 @@ def test_a_record_without_a_tax_number_cannot_join_two_companies_with_different_
     assert report.duplicate_children == 1 and report.chain_links_refused == 1 and report.exact_links_vetoed == 1
     assert result["1"][0] is False or result["3"][0] is False                                   # the two tax numbers did not end up in one group
     assert any("two different tax numbers into one group" in w for w in report.warnings)
+
+
+def test_a_copy_without_a_tax_number_that_fits_two_companies_equally_is_not_given_to_either(tmp_path):
+    """Found by the German scale file: two companies with the same name and address but different tax numbers, and a copy without a tax number. The copy was attached
+    to whichever company the matcher reached first (and filled that company's blanks); half the time the wrong one. Now it loads on its own and a person decides."""
+    rows = [row(1, "Globalfleischwaren AG", street="Lindenring 4", tax="DE487209018"), row(2, "Globalfleischwaren AG", street="Lindenring 4", tax="DE136061384"),
+            row(3, "  GLOBALFLEISCHWAREN  AG ", street="Lindenring 4")]
+    report, result = run(tmp_path, rows)
+    assert report.duplicate_children == 0 and not any(child for child, _ in result.values())
+    assert report.ambiguous_pairs_held_back == 2 and report.possible_duplicate_pairs >= 2
+    assert any("could belong to either" in w for w in report.warnings)
+
+
+def test_stronger_evidence_still_decides_between_two_companies(tmp_path):
+    """The copy shares the phone of one company and only the name with the other: the phone decides, nothing is ambiguous."""
+    rows = [row(1, "Globalfleischwaren AG", street="Lindenring 4", tax="DE487209018", phone="+49 30 1234567"),
+            row(2, "Globalfleischwaren AG", street="Lindenring 4", tax="DE136061384"),
+            row(3, "  GLOBALFLEISCHWAREN  AG ", street="Lindenring 4", phone="+49 30 1234567")]
+    report, result = run(tmp_path, rows)
+    assert report.duplicate_children == 1 and report.ambiguous_pairs_held_back == 0
+    assert result["3"][0] and not result["2"][0]
 
 
 def test_a_person_can_still_force_the_merge_of_two_tax_numbers(tmp_path):
@@ -167,6 +219,27 @@ def test_a_misplaced_space_in_a_name_at_the_same_address_is_still_the_same_custo
     for r in rows[2:]:
         r["HOUSE_NUM1"], r["POST_CODE1"] = "155", "75501"
     assert run(tmp_path, rows)[0].duplicate_children == 2
+
+
+def test_a_typo_inside_the_legal_form_at_the_same_address_is_still_the_same_customer(tmp_path):
+    """Found by the German scale file: "Jung Bau GmbH" / "Jung BauG mbH", "Mainbau GmbH & Co. KG" / "Mainbau mGbH & Co. KG". The legal form was stripped from one
+    name only, so "JUNG BAU" met "JUNG BAUG MBH" and stayed below the threshold."""
+    cases = [("Jung Bau GmbH", "Jung BauG mbH"), ("Mainbau GmbH & Co. KG", "Mainbau mGbH & Co. KG"), ("Brö Bau GmbH & Co. KG", "Brö Bau GmHb & Co. KG"),
+             ("Daan Bau GmbH & Co. KG", "Daan Ba uGmbH & Co. KG")]
+    for n, (x, y) in enumerate(cases):
+        rows = [row(1, x, street="Kantallee", city="Gaholz"), row(2, y, street="Kantallee", city="Gaholz")]
+        for r in rows:
+            r["HOUSE_NUM1"], r["POST_CODE1"] = "173", "50726"
+        sub = tmp_path / f"t{n}"
+        sub.mkdir()
+        assert run(sub, rows)[0].duplicate_children == 1, (x, y)
+    for n, (x, y) in enumerate([("Jung Bau GmbH", "Jung Glas GmbH"), ("Ostgartenbau GmbH", "Schmidt Gartenbau GmbH")]):   # two firms in one building
+        rows = [row(1, x, street="Humboldtplatz", city="Gaholz"), row(2, y, street="Humboldtplatz", city="Gaholz")]
+        for r in rows:
+            r["HOUSE_NUM1"], r["POST_CODE1"] = "65", "70045"
+        sub = tmp_path / f"other{n}"
+        sub.mkdir()
+        assert run(sub, rows)[0].duplicate_children == 0, (x, y)
 
 
 def test_same_name_city_postal_code_and_number_but_a_different_street_is_not_merged(tmp_path):

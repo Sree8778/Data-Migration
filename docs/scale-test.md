@@ -82,3 +82,31 @@ evidence, and a record with an e-mail, phone or tax number is linked by those an
 * The first dataset's file and generator were deleted from the scratch folder before the changed matching could be rerun on it, so its numbers above are from before the
   second round of matching changes. The unit tests (724 passed, 72 skipped for want of the real-server containers) pin what the first dataset found.
 * Same synthetic-data, one-machine, stand-in-SAP caveats as above. The assistant was run without a model.
+
+# Third run: the German dataset again (December 2026)
+
+Rerun of `gen_scale_dataset_de.py` (1,000,000 rows) on a clean install with DuckDB 2.0.1, `--skip-ai --lineage NONE --exclude-defects`, 4 CPU cores.
+
+| What it found | Change |
+|---|---|
+| A fresh install got DuckDB 2.0, which rejects the old lambda syntax (`x -> ...`) and fails on quoted line breaks in parallel CSV reads with `null_padding`: 6 tests failed, the construction workflow and the control-character run broke | `lambda x: ...`; `parallel=false` on the three `null_padding` readers; `duckdb>=1.3` |
+| 6 "branches sharing a phone" traps merged: a branch office with the head office's number, at another street, linked to a parent record that has no tax number, so nothing vetoed it | A shared **phone** link between two records at plainly different streets (the same street check as `street_conflict_pairs_held_back`) is not merged; the pair goes to the review list (`exact_links_held_back`). E-mail and tax-number links are left alone |
+| A tax-less copy of a company that has a same-name, same-address twin with another tax number was attached to whichever of the two was met first, and filled that company's blanks. The second run called this "right"; half the time it is the wrong legal entity, and nothing in the data can say which | Such a record (its strongest evidence points equally to two tax numbers) is merged into neither; it loads on its own and its pairs go to the review list (`ambiguous_pairs_held_back`). Stronger evidence (a shared phone with one of them) still decides |
+| A typo inside the legal form ("Jung BauG mbH", "Mainbau mGbH") kept it from being stripped on one side only, so "JUNG BAU" met "JUNG BAUG MBH" | In the house number + postal code pass, names are also compared with the legal form left in, but only where the legal form was stripped unevenly (with it on both sides, "OSTGARTENBAUGMBH" and "SCHMIDTGARTENBAUGMBH" scored 83 and two firms in one building merged) |
+| A model with no output limit (qwen2.5-coder:3b in JSON mode) generated until the 900 s timeout and aborted the whole AI mapping run | Every Ollama request carries `max_tokens` (`OLLAMA_MAX_TOKENS`, default 1024); a cut-off reply is invalid JSON and that one column becomes an error for review |
+| `scripts/scale_test.py` imports `psutil`, which was not in `requirements.txt` | Added |
+
+## Result
+
+| Stage | Time |
+|---|---|
+| Land, profile, quality assessment | 4 s, 4 s, 6 s |
+| Transform + deduplicate + validate | 170 s, server peak 1.7 GB |
+| Cockpit workbook + sandbox SAP load (968,775 partners, 0 failed) | 230 s |
+
+Counters add up; no merged group holds two different tax numbers; none of the must-not-load rows reached the loadable file. **Look-alikes wrongly merged: 0** (was 6).
+Of the 28,000 planted duplicates 102 are not merged, and every one is accounted for: 44 are the generator's "Werk N" rename (the truth file and the "numbered" trap
+contradict each other), 56 are on the review list (the ambiguous tax-less copies above, by design), and 2 are copies whose name is over SAP's 40 characters only because of
+doubled spaces, rejected by validation before matching. None is lost silently.
+
+Not done: the first dataset's generator is still missing, so the first run was not repeated; the review list grew from 75 to 193 pairs, which is work for a person.
