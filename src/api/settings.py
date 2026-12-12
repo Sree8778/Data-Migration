@@ -77,6 +77,7 @@ class Settings:
     connection_admins: Optional[tuple[str, ...]] = None
     max_extract_mb: int = 2048
     ai_consistency_runs: int = 2
+    ai_rules: bool = True  # settle obvious columns without the model (MIGRATION_AI_RULES=false sends every column to it)
     preflight: str = "enforce"
     require_auth: bool = False
     key_roles: Mapping[str, frozenset] = field(default_factory=dict, repr=False)   # key -> roles; a key not in here has every role
@@ -125,6 +126,7 @@ class Settings:
             connection_admins=tuple(_split(env.get("MIGRATION_CONNECTION_ADMINS", ""))) or None,
             max_extract_mb=int(env.get("MIGRATION_MAX_EXTRACT_MB", "2048")),
             ai_consistency_runs=max(1, min(5, int(env.get("MIGRATION_AI_CONSISTENCY_RUNS", "2")))),
+            ai_rules=env.get("MIGRATION_AI_RULES", "true").strip().lower() not in ("0", "false", "no", "off"),
             preflight=_preflight_mode(env.get("MIGRATION_PREFLIGHT", "enforce")),
             retention_days=int(env["MIGRATION_RETENTION_DAYS"]) if env.get("MIGRATION_RETENTION_DAYS", "").strip() else None,
             audit_hmac_key=env.get("MIGRATION_AUDIT_HMAC_KEY", "").strip() or None,

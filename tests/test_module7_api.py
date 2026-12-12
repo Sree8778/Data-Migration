@@ -80,6 +80,7 @@ def encoder():
 
 
 def make_ctx(session_factory, tmp_path, encoder=None, llm=None, jira=None, **settings) -> AppContext:
+    settings.setdefault("ai_rules", False)  # the scripted model must see every column; the rules have their own tests (test_module3_mapper.py)
     cfg = Settings(workspace_dir=tmp_path / "workspace", auto_seed=False, **settings)
     return AppContext(cfg, session_factory, llm_mapper=llm or scripted_llm(), encoder=encoder, jira=jira)
 

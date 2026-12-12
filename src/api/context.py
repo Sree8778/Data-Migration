@@ -158,7 +158,7 @@ class AppContext:
                 sf = self.session_factory
                 embeddings = EmbeddingService(sf, encoder=self._encoder, cache_dir=self.workspace / "cache")
                 llm = self._llm or LLMMapperService.from_env(gemini=self.gemini_keys)
-                self._mapping_orchestrator = MappingOrchestrator(sf, embeddings, llm, RuleValidator(sf), consistency_runs=self.settings.ai_consistency_runs)
+                self._mapping_orchestrator = MappingOrchestrator(sf, embeddings, llm, RuleValidator(sf), consistency_runs=self.settings.ai_consistency_runs, rules=self.settings.ai_rules)
             return self._mapping_orchestrator
 
     # ------------------------------------------------------------------ SAP clients

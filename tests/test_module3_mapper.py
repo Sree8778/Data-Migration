@@ -21,6 +21,7 @@ from src.schemas.mapping_ai import (
     ProposalOutcome,
     ReviewStatus,
     SourceColumnContext,
+    TargetCandidate,
 )
 from src.schemas.metadata import (
     BulkColumnRegistration,
@@ -37,7 +38,7 @@ from src.services.llm_mapper_service import (
     LLMOutputError,
     LLMUnavailableError,
 )
-from src.services.mapping_orchestrator import TOP_K, MappingOrchestrator
+from src.services.mapping_orchestrator import RULE_MODEL_NAME, TOP_K, MappingOrchestrator, rule_decision
 from src.services.metadata_service import MappingValidationError, NotFoundError
 from src.services.rule_validator import RuleValidator, validate_sql_expression
 
@@ -143,8 +144,9 @@ def legacy_table(service, embeddings):
     return table
 
 
-def orchestrator(session_factory, embeddings, llm):
-    return MappingOrchestrator(session_factory, embeddings, llm, RuleValidator(session_factory))
+def orchestrator(session_factory, embeddings, llm, rules=False):
+    """`rules` off by default: most tests here are about how the model's answers are handled, so every column must reach the model."""
+    return MappingOrchestrator(session_factory, embeddings, llm, RuleValidator(session_factory), rules=rules)
 
 
 # ------------------------------------------------------------------ 1. vector retrieval
@@ -501,3 +503,62 @@ def test_sample_values_rescue_cryptic_names_without_losing_the_name_ranking(embe
     assert len(with_samples) == len(set(with_samples)) == 8
     assert embeddings.get_top_k_candidates("ORT01", "VARCHAR2", 8, ["Berlin"]) == embeddings.get_top_k_candidates("ORT01", "VARCHAR2", 8, ["Berlin"])  # reproducible
     assert embeddings.get_top_k_candidates("CUST_NAME", "VARCHAR2", 3, []) == embeddings.get_top_k_candidates("CUST_NAME", "VARCHAR2", 3)  # no samples = unchanged
+
+
+# ------------------------------------------------------------------ columns settled without the model
+def _cand(table, column, score, description=None, check_table=None):
+    return TargetCandidate(column_id=1, table_id=1, table_name=table, column_name=column, data_type="CHAR", char_max_length=40,
+                           description=description, check_table=check_table, score=score)
+
+
+def _source(name, null_ratio=0.1):
+    return SourceColumnContext(column_id=1, column_name=name, data_type="VARCHAR", null_ratio=null_ratio, distinct_ratio=0.9)
+
+
+PHONE = _cand("ADR2", "TEL_NUMBER", 0.70, "Telephone number (TELF1, phone, tel, telephone)")
+FAX = _cand("ADR3", "FAX_NUMBER", 0.69, "Fax number (TELFX, fax)")
+
+
+def test_a_column_named_as_the_sap_catalog_names_one_field_is_settled_without_the_model():
+    rule, rec_ = rule_decision(_source("Phone"), [FAX, PHONE])
+    assert rule == "alias" and (rec_.target_table, rec_.target_column, rec_.rule_type) == ("ADR2", "TEL_NUMBER", "DIRECT_COPY")
+    assert "without the AI" in rec_.reasoning
+
+
+def test_only_the_whole_name_counts_so_a_nested_path_is_not_matched_on_its_last_part():
+    # "bank.phone" is not "phone": the bank's number is a different thing, so the model is asked (the two candidates are too close to decide on similarity)
+    assert rule_decision(_source("bank.phone"), [FAX, PHONE]) is None
+
+
+def test_a_name_two_fields_share_or_a_code_field_goes_to_the_model():
+    terms_c = _cand("KNB1", "ZTERM", 0.8, "Terms of payment key (terms)", check_table="T052")
+    terms_v = _cand("LFB1", "ZTERM", 0.8, "Terms of payment key (terms)", check_table="T052")
+    assert rule_decision(_source("terms"), [terms_c, terms_v]) is None
+    country = _cand("ADRC", "COUNTRY", 0.9, "Country key (LAND1, country)", check_table="T005")
+    assert rule_decision(_source("country"), [country, _cand("ADRC", "CITY1", 0.5)]) is None  # needs a lookup, not a copy: the model's call
+
+
+def test_a_clear_leader_by_meaning_is_settled_but_a_close_race_is_not():
+    street = _cand("ADRC", "STREET", 0.79)
+    rule, rec_ = rule_decision(_source("Strasse"), [street, _cand("ADRC", "HOUSE_NUM1", 0.60)])
+    assert rule == "similarity" and rec_.target_column == "STREET"
+    assert rule_decision(_source("Strasse"), [street, _cand("ADRC", "HOUSE_NUM1", 0.75)]) is None  # 0.04 ahead: too close
+    assert rule_decision(_source("Strasse"), [_cand("ADRC", "STREET", 0.60), _cand("ADRC", "HOUSE_NUM1", 0.40)]) is None  # far ahead of a poor field
+    assert rule_decision(_source("KUNDE_NR"), [_cand("BUT000", "BP_EXT", 0.9), _cand("ADRC", "STREET", 0.1)]) is None  # key columns: the model decides
+
+
+def test_an_empty_column_is_not_sent_to_the_model():
+    assert rule_decision(_source("OLD_FLAG", null_ratio=1.0), [PHONE]) == ("empty", None)
+
+
+def test_settled_columns_skip_the_model_are_validated_and_say_so(service, session_factory, embeddings, legacy_table):
+    llm, transport = make_llm(script={**SCRIPT, "EMAIL": NO_MATCH_REPLY})
+    report = orchestrator(session_factory, embeddings, llm, rules=True).generate_table_mapping_report(legacy_table.id)
+    by = {p.source_column: p for p in report.proposals}
+    asked = {json.loads(next(m["content"] for m in b["messages"] if m["role"] == "user"))["source_column"]["name"] for b in transport.requests}
+    assert by["EMAIL"].decided_by == "alias" and by["EMAIL"].runs == 0 and "EMAIL" not in asked
+    assert by["EMAIL"].outcome == ProposalOutcome.SAVED and by["EMAIL"].recommendation.target_column == "SMTP_ADDR"
+    assert by["COUNTRY_CD"].decided_by == "ai" and "COUNTRY_CD" in asked  # a code field: the model's call
+    with session_factory() as s:
+        rule = s.get(MapFieldRule, by["EMAIL"].field_rule_id)
+        assert rule.ai_model_name == RULE_MODEL_NAME and "without the AI" in rule.ai_reasoning

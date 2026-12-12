@@ -63,7 +63,7 @@ The application works without a model; the AI features (mapping suggestions, loo
 | Provider | Setup |
 |---|---|
 | **Gemini** | `LLM_PROVIDER=gemini` and `GEMINI_API_KEYS=key1,key2` (several keys rotate when one hits its quota). Keys can also be added in the UI; they are held in memory unless `MIGRATION_GEMINI_KEYS_FILE` is set. Set `GEMINI_MODEL` to a versioned model name so results are reproducible. |
-| **Ollama** (default) | Run Ollama locally; `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and `OLLAMA_MODEL` (default `qwen2.5-coder:7b`); `OLLAMA_MAX_TOKENS` caps one reply (default 1024). On a CPU without a graphics card expect 20-50 s per column. |
+| **Ollama** (default) | Run Ollama locally; `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) and `OLLAMA_MODEL` (default `qwen2.5-coder:7b`); `OLLAMA_MAX_TOKENS` caps one reply (default 1024). On a CPU without a graphics card expect about 20 s per column the model is asked about; obvious columns (catalog names, a clear leader by meaning, empty columns) are settled without it, see docs/ai-evaluation.md. |
 
 Never commit API keys. The `.gitignore` excludes `.env*`, `gemini_keys*.json` and Firebase service-account files.
 

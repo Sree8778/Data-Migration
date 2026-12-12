@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import Counter
 from decimal import Decimal
+import os
 import re
 from typing import Callable, Iterable, Optional
 
@@ -27,6 +28,7 @@ from src.db.enums import MappingStatus, PiiClassification, RuleType, TargetType
 from src.db.models import CatColumn, CatDataSource, CatTable, MapFieldRule, MapTableRule
 from src.schemas.mapping_ai import (
     ColumnProposal,
+    FieldMappingRecommendation,
     MappingGenerationReport,
     ProposalOutcome,
     ReviewStatus,
@@ -48,6 +50,18 @@ from src.services.rule_validator import RuleValidator
 _MASKED_CLASSES = (PiiClassification.CONFIDENTIAL, PiiClassification.RESTRICTED_PII)
 TOP_K = 8  # wider than the 5 that suited tidy names: cryptic legacy names need the extra candidates
 MAX_CONSISTENCY_RUNS = 5
+
+# Columns settled WITHOUT the model (the model takes 20-50 s a column on a CPU; these rules take microseconds). Each is still only a proposal that a
+# person approves, it is validated like a model answer, and any doubt from the validator sends the column to the model after all.
+#  - an empty column (no value in any row) has nothing to map;
+#  - the column's whole name is one of the names the SAP catalog lists for exactly one candidate field ("Telephone number (TELF1, phone, tel, telephone)");
+#  - the name-similarity ranking puts one candidate clearly ahead of the rest.
+# Never for a field with a check table (country, currency, payment terms ...): those usually need a lookup, not a copy, and that is the model's call.
+# The two similarity numbers were set on the 34-column answer key (scripts/compare_ai_vs_manual.py): every column that led by 0.05 or more was right there,
+# the closest wrong leader led by 0.044, so 0.08 leaves a margin. RULE_LEAD > 1 switches the similarity rule off.
+RULE_MIN_SIMILARITY = float(os.environ.get("MAPPING_RULE_MIN_SIMILARITY", "0.70"))
+RULE_LEAD = float(os.environ.get("MAPPING_RULE_LEAD", "0.08"))
+RULE_MODEL_NAME = "rules (no AI)"
 _NO_MATCH, _ERROR = ("NO_MATCH",), ("ERROR",)
 
 
@@ -90,6 +104,44 @@ _OTHER_DATA = {"tax", "vat", "house", "street", "bank", "iban", "phone", "tel", 
                "address", "addr", "name", "payment", "account", "group", "type", "language", "sales", "company"}
 
 
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _catalog_names(candidate: TargetCandidate) -> set[str]:
+    """The field's own name and the other names its description lists in brackets."""
+    names = {_plain(candidate.column_name)}
+    for group in re.findall(r"\(([^)]*)\)", candidate.description or ""):
+        names |= {_plain(n) for n in group.split(",")}
+    return names - {""}
+
+
+def rule_decision(ctx: SourceColumnContext, candidates: list[TargetCandidate]) -> Optional[tuple[str, Optional[FieldMappingRecommendation]]]:
+    """(rule, recommendation) when the column can be settled without the model, None when the model must be asked; recommendation None means no match."""
+    if ctx.null_ratio is not None and ctx.null_ratio >= 1.0:
+        return "empty", None
+    if pinned_targets(ctx.column_name):
+        return None  # a key column: the model is shown the pinned field and decides
+    name = _plain(ctx.column_name)
+    named = [c for c in candidates if name in _catalog_names(c)]
+    if len(named) == 1 and not named[0].check_table:
+        c = named[0]
+        return "alias", FieldMappingRecommendation(
+            target_table=c.table_name, target_column=c.column_name, confidence_score=0.9, rule_type="DIRECT_COPY", transformation_sql=None,
+            reasoning=f"Decided without the AI: '{ctx.column_name}' is a name the SAP catalog lists for {c.table_name}.{c.column_name}.")
+    if named:
+        return None  # several fields go by this name, or a code field: the model decides
+    ranked = sorted(candidates, key=lambda c: -c.score)
+    if len(ranked) >= 2:
+        best, lead = ranked[0], ranked[0].score - ranked[1].score
+        if best.score >= RULE_MIN_SIMILARITY and lead >= RULE_LEAD and not best.check_table:
+            return "similarity", FieldMappingRecommendation(
+                target_table=best.table_name, target_column=best.column_name, confidence_score=0.85, rule_type="DIRECT_COPY", transformation_sql=None,
+                reasoning=f"Decided without the AI: {best.table_name}.{best.column_name} is clearly the closest field by meaning (similarity {best.score:.2f}, "
+                          f"{lead:.2f} ahead of {ranked[1].table_name}.{ranked[1].column_name}).")
+    return None
+
+
 def pinned_targets(column_name: str) -> list[tuple[str, str]]:
     """The targets that must be offered for a column whose name says it is the customer's or supplier's own key (CUST_ID, CUSTOMER_NO, KUNNR, LIFNR, a bare ID): the external partner
     number. Every migration maps the legacy key there, and similarity alone can rank bank numbers above it."""
@@ -119,7 +171,10 @@ class MappingOrchestrator:
         validator: RuleValidator,
         created_by: str = "ai-mapper",
         consistency_runs: int = 1,
+        rules: bool = True,
     ) -> None:
+        """`rules`: settle the obvious columns without the model (see RULE_LEAD); False sends every column to the model."""
+        self._rules = rules
         self._consistency_runs = max(1, min(MAX_CONSISTENCY_RUNS, int(consistency_runs)))
         self._session_factory = session_factory
         self._embeddings = embedding_service
@@ -195,6 +250,25 @@ class MappingOrchestrator:
             notify("column", position, len(columns), ctx.column_name)
             candidates = self._embeddings.get_top_k_candidates(ctx.column_name, ctx.data_type, TOP_K, ctx.sample_values, exclude_tables=excluded, must_include=pinned_targets(ctx.column_name))
             labels = [f"{c.table_name}.{c.column_name}" for c in candidates]
+            decision = rule_decision(ctx, candidates) if self._rules else None
+            if decision is not None:
+                rule, rec = decision
+                if rec is None:
+                    proposals.append(ColumnProposal(
+                        source_column=ctx.column_name, outcome=ProposalOutcome.NO_MATCH, candidates=labels, runs=0, decided_by=rule,
+                        reasons=["The column is empty in every row: there is nothing to map."],
+                    ))
+                    continue
+                result = self._validator.validate(rec, allowed_source_columns=all_names, candidates=candidates, source=ctx)
+                if result.persistable and not result.reasons:
+                    validations[ctx.column_name] = result
+                    confidences[ctx.column_name] = rec.confidence_score
+                    proposals.append(ColumnProposal(
+                        source_column=ctx.column_name, outcome=ProposalOutcome.SAVED, status=ReviewStatus.OK, recommendation=rec,
+                        candidates=labels, runs=0, decided_by=rule,
+                    ))
+                    continue
+                # the validator has a doubt about the rule's answer: the model decides after all
             answers: list = []  # a FieldMappingRecommendation, None (NO_MATCH) or the error text, one per run
             for _ in range(runs):
                 try:
@@ -383,7 +457,7 @@ class MappingOrchestrator:
                     rule_type=RuleType(rec.rule_type),
                     transformation_logic=val.transformation_sql,
                     ai_suggested=True,
-                    ai_model_name=self._llm.model_name,
+                    ai_model_name=self._llm.model_name if p.decided_by == "ai" else RULE_MODEL_NAME,
                     ai_confidence_score=Decimal(str(rec.confidence_score)).quantize(Decimal("0.0001")),
                     ai_reasoning=reasoning,
                     is_mandatory_target=val.target_is_mandatory,

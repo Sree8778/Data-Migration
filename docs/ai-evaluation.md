@@ -64,3 +64,22 @@ What was found, and what changed:
 Regression tests: `tests/test_ai_quality.py` (12 German column names must have the right field among the candidates; which expressions count as changing the values; the padded postal code is flagged, a cast is not).
 
 Still true: one model, small samples (about 400 rows for the German and Firestore-style files), answer key written by a person; the local Ollama model was only tried on the English file (9 of 10, `COUNTRY` sent to the bank-country field, caught by the review flag).
+
+## Third evaluation: the local model, made faster (Ollama `qwen2.5-coder:7b` on a 4-core CPU without a graphics card, December 2026)
+
+Same three files and answer key, one run each (the local model is deterministic).
+
+| | Field right | Wrong | Missed | Time (English / German / nested) | Columns sent to the model |
+|---|---|---|---|---|---|
+| Before | 31 of 34 | 0 | 3 (`ZAHLUNGSBED`, `name`, `terms`: "no match" although the field was a candidate) | 277 s / 622 s / 406 s | 35 of 35 |
+| After | 33 of 34 | 0 | 1 (`ZAHLUNGSBED`) | 129 s / 147 s / 144 s | 20 of 35 |
+
+What changed:
+
+| Change | Effect |
+|---|---|
+| Obvious columns are settled without the model (`rule_decision` in `mapping_orchestrator.py`): an empty column; a column whose whole name is one the SAP catalog lists for exactly one candidate field (`EMAIL`, `PHONE`, `UST_IDNR` ...); a column whose closest field by meaning is at least 0.70 similar and 0.08 ahead of the next. Never for a field with a check table (country, currency, payment terms), which usually needs a lookup. Each is validated like a model answer, any doubt sends the column to the model after all, and the rule is stored with model name "rules (no AI)" and says so in its reasoning | 15 of 35 columns took no model time, all 15 right |
+| The model is asked for ONE short sentence of reasoning, and the candidate list leaves out keys that say nothing (`rank`, `mandatory: false`) | About 21 s per column instead of 37-40 s |
+| (Checked, nothing to change: Ollama already reuses the unchanged system prompt between columns; a fresh one costs 5.5 s, a reused one 0.4 s) | |
+
+Caution: the 0.08 lead was chosen on this same answer key (every leader by 0.05 or more was right; the closest wrong leader led by 0.044), so it is tuned, not proven; `MAPPING_RULE_LEAD` and `MAPPING_RULE_MIN_SIMILARITY` change it, and `MAPPING_RULE_LEAD=2` switches the similarity rule off. The English file's earlier time may include loading the model (up to about 150 s); German and nested together went from 1028 s to 291 s. Lookups are still weak: 1 of 6 columns that need one was proposed as a lookup (5 as a copy, all flagged for review), the same as before.

@@ -94,6 +94,7 @@ class ColumnProposal(BaseModel):
     runs: int = 1  # how many times the model was asked about this column
     agreement: float = 1.0  # share of those runs that gave the answer that was kept (1.0 = unanimous)
     alternatives: list[str] = Field(default_factory=list)  # the answers that lost the vote, "n x TABLE.COLUMN (RULE_TYPE)"
+    decided_by: str = "ai"  # "ai", or the rule that settled the column without asking the model: "empty", "alias", "similarity"
 
 
 class MappingGenerationReport(BaseModel):

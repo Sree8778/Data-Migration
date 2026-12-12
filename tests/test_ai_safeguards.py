@@ -43,7 +43,7 @@ class FlakyLLM:
 
 
 def generate(session_factory, embeddings, llm, table_id, runs):
-    orchestrator = MappingOrchestrator(session_factory, embeddings, llm, RuleValidator(session_factory))
+    orchestrator = MappingOrchestrator(session_factory, embeddings, llm, RuleValidator(session_factory), rules=False)  # these tests are about the model's answers
     report = orchestrator.generate_table_mapping_report(table_id, consistency_runs=runs)
     return report, {p.source_column: p for p in report.proposals}
 
